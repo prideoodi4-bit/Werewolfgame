@@ -1,0 +1,496 @@
+diff --git a/Werewolf for Telegram/Werewolf Control/Handlers/UpdateHandler.cs b/Werewolf for Telegram/Werewolf Control/Handlers/UpdateHandler.cs
+index cbccba6..262f032 100644
+--- a/Werewolf for Telegram/Werewolf Control/Handlers/UpdateHandler.cs	
++++ b/Werewolf for Telegram/Werewolf Control/Handlers/UpdateHandler.cs	
+@@ -1,4 +1,4 @@
+-using Database;
++﻿using Database;
+ using System;
+ using System.Collections.Generic;
+ using System.Data.SqlTypes;
+@@ -253,6 +253,7 @@ namespace Werewolf_Control.Handler
+                     return; //toss it
+ #endif
+ 
++                if (DeadMute.TryCommand(update.Message)) return;
+                 var id = update.Message.Chat.Id;
+ 
+ #if DEBUG
+@@ -783,6 +784,7 @@ namespace Werewolf_Control.Handler
+         private static void HandleCallbackCore(CallbackQuery query)
+         {
+             Bot.MessagesProcessed++;
++            if (DeadMute.TryCallback(query)) return;
+             //Bot.CommandsReceived++;
+             using (var DB = new WWContext())
+             {
+diff --git a/Werewolf for Telegram/Werewolf Control/Helpers/Bot.cs b/Werewolf for Telegram/Werewolf Control/Helpers/Bot.cs
+index 023dcef..b4703c1 100644
+--- a/Werewolf for Telegram/Werewolf Control/Helpers/Bot.cs	
++++ b/Werewolf for Telegram/Werewolf Control/Helpers/Bot.cs	
+@@ -113,6 +113,7 @@ namespace Werewolf_Control.Helpers
+ 
+ 
+             Me = Api.GetMeAsync().Result;
++            DeadMute.Start();
+             //Api.OnMessage += ApiOnOnMessage;
+             Console.Title += " " + Me.Username;
+             if (!String.IsNullOrEmpty(updateid))
+diff --git a/Werewolf for Telegram/Werewolf Control/Helpers/DeadMute.cs b/Werewolf for Telegram/Werewolf Control/Helpers/DeadMute.cs
+new file mode 100644
+index 0000000..243b2a9
+--- /dev/null
++++ b/Werewolf for Telegram/Werewolf Control/Helpers/DeadMute.cs	
+@@ -0,0 +1,376 @@
++using System;
++using System.Collections.Generic;
++using System.Globalization;
++using System.IO;
++using File = System.IO.File;
++using System.Linq;
++using System.Net.Http;
++using System.Threading;
++using Newtonsoft.Json;
++using Newtonsoft.Json.Linq;
++using Telegram.Bot;
++using Telegram.Bot.Types;
++using Telegram.Bot.Types.Enums;
++using Telegram.Bot.Types.ReplyMarkups;
++using Werewolf_Control.Models;
++
++namespace Werewolf_Control.Helpers
++{
++    // Real Telegram restrictions apply to the entire supergroup, not just its topic.
++    // Short, renewable server-side leases prevent an indefinite mute on a process crash.
++    internal static class DeadMute
++    {
++        private const int LeaseSeconds = 150, RenewSeconds = 55, SnapshotTimeout = 12;
++        private static readonly object SnapGate = new object(), Gate = new object();
++        private static readonly Dictionary<string, Snapshot> Snapshots = new Dictionary<string, Snapshot>();
++        private static readonly Dictionary<string, Entry> Entries = new Dictionary<string, Entry>();
++        private static Dictionary<long, bool> Overrides = new Dictionary<long, bool>();
++        private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
++        private static readonly Random Random = new Random();
++        private static int Started;
++        private static string ConfigPath => Environment.GetEnvironmentVariable("WW_DEADMUTE_SETTINGS")
++            ?? Path.Combine(Bot.LogDirectory, "dead-mute-settings.json");
++
++        private sealed class Snapshot
++        {
++            public DateTime Seen;
++            public List<GameInfo> Games;
++        }
++        private sealed class Entry
++        {
++            public long Chat, User, Until, PriorUntil;
++            public int? Topic;
++            public string Game;
++            public bool Exempt, Confirmed, Notified, FailureNotified, AdminNotice, PendingRelease;
++            public DateTime Next;
++        }
++        private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
++        private static string Key(string game, long user) => game + "|" + user.ToString(CultureInfo.InvariantCulture);
++        private static bool Enabled(long chat)
++        {
++            bool value;
++            return Overrides.TryGetValue(chat, out value) ? value
++                : Environment.GetEnvironmentVariable("WW_DEAD_MUTE") != "0";
++        }
++        internal static void Observe(string node, IEnumerable<GameInfo> games)
++        {
++            if (string.IsNullOrEmpty(node) || games == null) return;
++            lock (SnapGate)
++                Snapshots[node] = new Snapshot { Seen = DateTime.UtcNow, Games = games.ToList() };
++        }
++        internal static void End(string node, long chat, int? topic)
++        {
++            if (node == null) return;
++            lock (SnapGate)
++            {
++                Snapshot s;
++                if (Snapshots.TryGetValue(node, out s))
++                    s.Games.RemoveAll(g => g.GroupId == chat && g.MessageThreadId == topic);
++            }
++        }
++        internal static void Start()
++        {
++            if (Interlocked.Exchange(ref Started, 1) != 0) return;
++            try
++            {
++                if (File.Exists(ConfigPath))
++                    Overrides = JsonConvert.DeserializeObject<Dictionary<long, bool>>(File.ReadAllText(ConfigPath))
++                        ?? new Dictionary<long, bool>();
++            }
++            catch { Console.Error.WriteLine("DeadMute: settings could not be loaded"); }
++            new Thread(Work) { IsBackground = true, Name = "DeadMute" }.Start();
++        }
++        private static void Work()
++        {
++            while (true)
++            {
++                try
++                {
++                    List<GameInfo> games;
++                    lock (SnapGate)
++                    {
++                        foreach (var k in Snapshots.Where(p => p.Value.Seen.AddSeconds(SnapshotTimeout) < DateTime.UtcNow).Select(p => p.Key).ToList())
++                            Snapshots.Remove(k);
++                        games = Snapshots.Values.SelectMany(s => s.Games).Where(g => g.State == GameState.Running && !string.IsNullOrEmpty(g.Guid)).ToList();
++                    }
++                    lock (Gate) Reconcile(games);
++                }
++                catch { Console.Error.WriteLine("DeadMute: reconciliation failed; leases expire automatically"); }
++                Thread.Sleep(500);
++            }
++        }
++        private static void Reconcile(List<GameInfo> games)
++        {
++            var desired = new HashSet<string>();
++            var running = games.Where(g => g.State == GameState.Running && !string.IsNullOrEmpty(g.Guid) && Enabled(g.GroupId)).ToList();
++            // Once dead, stay muted/exempt until this game ends, even if the game
++            // temporarily marks a dying Hunter alive to allow the final private action.
++            foreach (var pair in Entries)
++                if (running.Any(g => g.Guid == pair.Value.Game && g.GroupId == pair.Value.Chat && g.MessageThreadId == pair.Value.Topic))
++                    desired.Add(pair.Key);
++            foreach (var g in running)
++            {
++                foreach (var id in g.DeadUsers ?? new HashSet<long>())
++                {
++                    if (id <= 0) continue;
++                    string key = Key(g.Guid, id);
++                    desired.Add(key);
++                    if (!Entries.ContainsKey(key))
++                        Entries[key] = new Entry { Chat = g.GroupId, Topic = g.MessageThreadId, Game = g.Guid, User = id };
++                }
++            }
++            // Release before applying fresh mutes. No API request is sent on the TCP receive thread.
++            foreach (var item in Entries.ToList())
++            {
++                var e = item.Value;
++                if (!desired.Contains(item.Key) && !e.PendingRelease)
++                { e.PendingRelease = true; e.Next = DateTime.MinValue; }
++                if (e.PendingRelease)
++                {
++                    if (e.Until == 0 || Math.Max(e.Until, e.PriorUntil) <= Now || (e.Next <= DateTime.UtcNow && Release(e)))
++                    {
++                        e.Until = 0; e.PriorUntil = 0; e.Confirmed = false; e.PendingRelease = false;
++                        if (!desired.Contains(item.Key)) Entries.Remove(item.Key);
++                    }
++                    else if (e.Next <= DateTime.UtcNow) e.Next = DateTime.UtcNow.AddSeconds(4);
++                }
++            }
++            foreach (var item in Entries.ToList())
++            {
++                var e = item.Value;
++                if (!desired.Contains(item.Key) || e.Exempt || e.PendingRelease || e.Next > DateTime.UtcNow) continue;
++                try { ApplyOrRenew(e); }
++                catch { e.Next = DateTime.UtcNow.AddSeconds(8); }
++            }
++        }
++
++        // The pinned Telegram.Bot package predates granular media permissions.
++        // Use the current documented Bot API method with all permission fields.
++        // Never log the request URL, token, exception body or user data.
++        #if DEADMUTE_TEST
++        internal static Func<string, Dictionary<string, string>, JToken> TestCall;
++#endif
++        private static JToken Call(string method, Dictionary<string, string> args)
++        {
++#if DEADMUTE_TEST
++            if (TestCall != null) return TestCall(method, args);
++#endif
++            using (var form = new FormUrlEncodedContent(args))
++            using (var response = Http.PostAsync("https://api.telegram.org/bot" + Bot.TelegramAPIKey + "/" + method, form).GetAwaiter().GetResult())
++            {
++                var data = JObject.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
++                if (!response.IsSuccessStatusCode || (bool?)data["ok"] != true)
++                    throw new InvalidOperationException("Telegram rejected " + method);
++                return data["result"];
++            }
++        }
++        private static JToken Member(long chat, long user) =>
++            Call("getChatMember", new Dictionary<string, string> { ["chat_id"] = chat.ToString(CultureInfo.InvariantCulture), ["user_id"] = user.ToString(CultureInfo.InvariantCulture) });
++        private static string Status(JToken member) => (string)member["status"] ?? "";
++        private static bool IsAdmin(JToken member) => Status(member) == "creator" || Status(member) == "administrator";
++        private static bool CanUnmute(JToken member) => Status(member) == "creator" ||
++            (Status(member) == "administrator" && (bool?)member["can_restrict_members"] == true);
++        private static readonly string[] PermissionKeys = {
++            "can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos",
++            "can_send_videos", "can_send_video_notes", "can_send_voice_notes", "can_send_polls",
++            "can_send_other_messages", "can_add_web_page_previews", "can_change_info",
++            "can_invite_users", "can_pin_messages", "can_manage_topics"
++        };
++        private static bool OwnLease(Entry e, JToken m)
++        {
++            return e.Until > 0 && Status(m) == "restricted" &&
++                ((long?)m["until_date"] == e.Until || (e.PriorUntil > 0 && (long?)m["until_date"] == e.PriorUntil)) &&
++                PermissionKeys.All(k => (bool?)m[k] != true);
++        }
++        private static void Restrict(Entry e, bool lift, long until = 0)
++        {
++            var perms = new JObject();
++            foreach (var k in PermissionKeys) perms[k] = lift;
++            var args = new Dictionary<string, string> {
++                ["chat_id"] = e.Chat.ToString(CultureInfo.InvariantCulture),
++                ["user_id"] = e.User.ToString(CultureInfo.InvariantCulture),
++                ["permissions"] = perms.ToString(Formatting.None),
++                ["use_independent_chat_permissions"] = "true"
++            };
++            if (!lift) args["until_date"] = until.ToString(CultureInfo.InvariantCulture);
++            if ((bool?)Call("restrictChatMember", args) != true) throw new InvalidOperationException("Restriction rejected");
++        }
++        private static void ApplyOrRenew(Entry e)
++        {
++            var m = Member(e.Chat, e.User);
++            if (IsAdmin(m))
++            {
++                e.Exempt = true;
++                if (!e.AdminNotice) { e.AdminNotice = true; Notice(e, AdminWarnings, false); }
++                return;
++            }
++            if (e.Confirmed && !OwnLease(e, m))
++            {
++                // A human changed/lifted our restriction or membership changed. Never fight the admin.
++                e.Exempt = true; e.Until = 0; e.PriorUntil = 0; return;
++            }
++            if (Status(m) != "member" && !OwnLease(e, m))
++            {
++                // Preserve any pre-existing moderation (including bans/other restrictions).
++                e.Exempt = true; e.Until = 0;
++                return;
++            }
++            if (e.Until == 0 && (string)Call("getChat", new Dictionary<string, string> { ["chat_id"] = e.Chat.ToString(CultureInfo.InvariantCulture) })["type"] != "supergroup")
++            { e.Exempt = true; Notice(e, FailedWarnings, false); return; }
++            if (!CanUnmute(Member(e.Chat, Bot.Me.Id)))
++            {
++                e.Exempt = true;
++                Notice(e, FailedWarnings, false);
++                return;
++            }
++            // Snapshots are rechecked immediately before a potentially disruptive API operation.
++            lock (SnapGate)
++                if (!Snapshots.Values.Any(s => s.Seen.AddSeconds(SnapshotTimeout) >= DateTime.UtcNow &&
++                    s.Games.Any(g => g.Guid == e.Game && g.GroupId == e.Chat && g.MessageThreadId == e.Topic &&
++                        g.State == GameState.Running && (e.Confirmed || (g.DeadUsers != null && g.DeadUsers.Contains(e.User)))))) return;
++            long nextUntil = Now + LeaseSeconds;
++            long previous = e.Until;
++            try
++            {
++                Restrict(e, false, nextUntil);
++                e.Until = nextUntil; e.PriorUntil = 0; e.Confirmed = true;
++                e.Next = DateTime.UtcNow.AddSeconds(RenewSeconds);
++                if (!e.Notified) { e.Notified = true; Notice(e, MutedWarnings, true); }
++            }
++            catch
++            {
++                // A timeout may mean the request was applied: check its exact expiration.
++                e.PriorUntil = previous; e.Until = nextUntil;
++                try
++                {
++                    var check = Member(e.Chat, e.User);
++                    if (OwnLease(e, check)) { e.Confirmed = true; e.Next = DateTime.UtcNow.AddSeconds(RenewSeconds); if (!e.Notified) { e.Notified = true; Notice(e, MutedWarnings, true); } return; }
++                    e.Until = previous; e.PriorUntil = 0;
++                }
++                catch { /* unknown result: bounded by the server's lease */ }
++                e.Next = DateTime.UtcNow.AddSeconds(8);
++                if (!e.FailureNotified) { e.FailureNotified = true; Notice(e, FailedWarnings, false); }
++            }
++        }
++        private static bool Release(Entry e)
++        {
++            try
++            {
++                var m = Member(e.Chat, e.User);
++                // Only lift the exact restriction we applied. Existing/manual restrictions remain intact.
++                if (!OwnLease(e, m)) return true;
++                Restrict(e, true);
++                return true;
++            }
++            catch { return false; }
++        }
++
++        private static readonly string[] MutedWarnings = {
++            "انتهى دورك، انكتمت لحد ما يخلص الكيم. تابع بس لا تخربها 😂",
++            "متت يا بطل، هسه الكتم لحد نهاية الكيم.",
++            "طلعت من اللعب، ممنوع الحچي لحد ما نعلن النتيجة.",
++            "راحت عليك هالجولة، تقييدك مؤقت لحد نهاية الكيم.",
++            "خلاص صرت من الموتى، تابع بصمت يمعود."
++        };
++        private static readonly string[] AdminWarnings = {
++            "أدمن وعلى راسي، بس متت! بعد لا تحچي لحد ما يخلص الكيم.",
++            "ما نكدر نكتمك لأنك أدمن، بس لا تحرگ اللعب على البقية.",
++            "خلص دورك يا أدمن، خلي الجماعة تكمل بدون حچي.",
++            "متت يمعود، استراح! صلاحيتك ما تمنع قوانين اللعب.",
++            "يا أدمن إلك احترامك، بس الموتى ما يحچون لحد نهاية الكيم."
++        };
++        private static readonly string[] FailedWarnings = {
++            "ما گدرت أكتم اللاعب. تأكد إني أدمن وعندي صلاحية تقييد الأعضاء والكروب سوبرگروب.",
++            "الكتم ما تم، صلاحيات التقييد أو نوع الكروب مو مناسب.",
++            "تعذر التقييد الحقيقي، راجع صلاحياتي ونوع الكروب.",
++            "ما صار كتم هالمرة، تأكد من صلاحية تقييد الأعضاء.",
++            "تليغرام ما قبل التقييد، تأكد الكروب سوبرگروب وعندي صلاحيات."
++        };
++        private static readonly string[] ReleaseWarnings = {
++            "انفك كتمك، الأدمن سمحلك تحچي.",
++            "تمام، رفعنالك تقييد اللعبة.",
++            "طلعناك من الكتم بطلب الأدمن.",
++            "تره الأدمن فتح الكتم، بعد لا تحرگ الكيم.",
++            "رجع الحچي إلك، الكتم الخاص باللعبة انفك."
++        };
++        private static void Notice(Entry e, string[] choices, bool button)
++        {
++            try
++            {
++                var text = "<a href=\"tg://user?id=" + e.User + "\">اللاعب</a>، " + choices[Random.Next(choices.Length)];
++                InlineKeyboardMarkup menu = button ? new InlineKeyboardMarkup(new[] { InlineKeyboardButton.WithCallbackData("🔊 فك كتم اللاعب", "deadmute|" + e.Game + "|" + e.User) }) : null;
++                Bot.Send(text, e.Chat, customMenu: menu, messageThreadId: e.Topic, inheritTopic: false).GetAwaiter().GetResult();
++            }
++            catch { Console.Error.WriteLine("DeadMute: game-topic notice failed (never redirected)"); }
++        }
++        private static void Answer(CallbackQuery q, string text)
++        {
++            try { Bot.Api.AnswerCallbackQueryAsync(q.Id, text, showAlert: true).GetAwaiter().GetResult(); }
++            catch { }
++        }
++        internal static bool TryCallback(CallbackQuery q)
++        {
++            if (q?.Data == null || !q.Data.StartsWith("deadmute|", StringComparison.Ordinal)) return false;
++            try
++            {
++                var parts = q.Data.Split('|'); long user;
++                if (q.Message == null || parts.Length != 3 || !long.TryParse(parts[2], out user))
++                { Answer(q, "الزر مو صالح."); return true; }
++                if (!CanUnmute(Member(q.Message.Chat.Id, q.From.Id)))
++                { Answer(q, "بس أدمن عنده صلاحية التقييد يگدر يفتح الكتم."); return true; }
++                lock (Gate)
++                {
++                    Entry e;
++                    if (!Entries.TryGetValue(Key(parts[1], user), out e) || e.Chat != q.Message.Chat.Id ||
++                        e.Topic != Bot.TopicOf(q.Message) || e.Exempt || e.Until == 0)
++                    { Answer(q, "هالكتم منتهي أو مو تابع لهالكيم."); return true; }
++                    e.Exempt = true; e.PendingRelease = true; e.Next = DateTime.MinValue;
++                    if (Release(e))
++                    {
++                        e.Until = 0; e.PriorUntil = 0; e.Confirmed = false; e.PendingRelease = false;
++                        Answer(q, "شلت تقييد اللعبة، إذا عليه كتم ثاني يبقى.");
++                        Notice(e, ReleaseWarnings, false);
++                    }
++                    else Answer(q, "تعذر الفك هسه، راح نحاول مرة ثانية.");
++                }
++            }
++            catch { Answer(q, "ما گدرت أفتح الكتم هسه."); }
++            return true;
++        }
++        internal static bool TryCommand(Message m)
++        {
++            if (m?.Text == null || m.Chat.Type == ChatType.Private) return false;
++            var parts = m.Text.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
++            if (parts.Length == 0) return false;
++            var command = parts[0].Split('@');
++            if (!string.Equals(command[0], "/deadmute", StringComparison.OrdinalIgnoreCase)) return false;
++            if (command.Length > 1 && !string.Equals(command[1], Bot.Me?.Username, StringComparison.OrdinalIgnoreCase)) return false;
++            try
++            {
++                if (m.From == null || !CanUnmute(Member(m.Chat.Id, m.From.Id)))
++                { Bot.Send("بس الأدمن الي عنده صلاحية تقييد يگدر يغير هالإعداد.", m.Chat.Id).Wait(); return true; }
++                lock (Gate)
++                {
++                    if (parts.Length == 2 && (parts[1] == "on" || parts[1] == "off"))
++                    {
++                        Overrides[m.Chat.Id] = parts[1] == "on";
++                        bool saved = true;
++                        try
++                        {
++                            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(ConfigPath)));
++                            string tmp = ConfigPath + ".tmp";
++                            File.WriteAllText(tmp, JsonConvert.SerializeObject(Overrides));
++                            if (File.Exists(ConfigPath)) File.Replace(tmp, ConfigPath, null); else File.Move(tmp, ConfigPath);
++                        }
++                        catch { saved = false; }
++                        Bot.Send((Enabled(m.Chat.Id) ? "🔇 كتم الموتى اشتغل." : "🔊 كتم الموتى توقف، تقييدات الكيم راح تنفك.") +
++                            (saved ? "" : "\nالإعداد مؤقت لأن ملف الحفظ مو متاح."), m.Chat.Id).Wait();
++                    }
++                    else Bot.Send("كتم الموتى: " + (Enabled(m.Chat.Id) ? "مشتغل" : "متوقف") + "\n/deadmute on — شغله\n/deadmute off — طفيه", m.Chat.Id).Wait();
++                }
++            }
++            catch { try { Bot.Send("ما گدرت أغير إعداد الكتم.", m.Chat.Id).Wait(); } catch { } }
++            return true;
++        }
++    }
++}
+diff --git a/Werewolf for Telegram/Werewolf Control/Helpers/TCP.cs b/Werewolf for Telegram/Werewolf Control/Helpers/TCP.cs
+index 95ab0eb..54d7417 100644
+--- a/Werewolf for Telegram/Werewolf Control/Helpers/TCP.cs	
++++ b/Werewolf for Telegram/Werewolf Control/Helpers/TCP.cs	
+@@ -264,6 +264,7 @@ namespace Werewolf_Control.Helpers
+                                 node.TotalPlayers = ni.TotalPlayers;
+                                 node.Uptime = ni.Uptime;
+                                 node.Games = ni.Games;
++                                DeadMute.Observe(ni.ClientId, ni.Games);
+                                 node.Version = ni.Version;
+                                 node.ShuttingDown = ni.ShuttingDown;
+                                 if (ni.Version.Contains("5984.20648"))
+@@ -273,6 +274,7 @@ namespace Werewolf_Control.Helpers
+                                 var gei = JsonConvert.DeserializeObject<GameEndInfo>(msg);
+                                 node = Bot.Nodes.FirstOrDefault(x => x.ClientId == gei.ClientId);
+                                 node?.EndGame(gei);
++                                DeadMute.End(gei.ClientId, gei.GroupId, gei.MessageThreadId);
+                                 break;
+                         }
+                     }
+diff --git a/Werewolf for Telegram/Werewolf Control/Models/GameInfo.cs b/Werewolf for Telegram/Werewolf Control/Models/GameInfo.cs
+index 707d002..ca21766 100644
+--- a/Werewolf for Telegram/Werewolf Control/Models/GameInfo.cs	
++++ b/Werewolf for Telegram/Werewolf Control/Models/GameInfo.cs	
+@@ -11,6 +11,7 @@ namespace Werewolf_Control.Models
+ {
+     public class GameInfo
+     {
++        public HashSet<long> DeadUsers { get; set; } = new HashSet<long>();
+         public HashSet<long> Users { get; set; } = new HashSet<long>();  //update this to users alive
+         public long GroupId { get; set; }
+         public int? MessageThreadId { get; set; }
+diff --git a/Werewolf for Telegram/Werewolf Control/WerewolfControl.csproj b/Werewolf for Telegram/Werewolf Control/WerewolfControl.csproj
+index 867750c..467360f 100644
+--- a/Werewolf for Telegram/Werewolf Control/WerewolfControl.csproj	
++++ b/Werewolf for Telegram/Werewolf Control/WerewolfControl.csproj	
+@@ -341,6 +341,7 @@
+     <Compile Include="Commands\Helpers.cs" />
+     <Compile Include="Handlers\UpdateHandler.cs" />
+     <Compile Include="Helpers\Bot.cs" />
++    <Compile Include="Helpers\DeadMute.cs" />
+     <Compile Include="Helpers\Characters.cs" />
+     <Compile Include="Helpers\Charting.cs" />
+     <Compile Include="Helpers\CLI.cs" />
+diff --git a/Werewolf for Telegram/Werewolf Node/Models/GameInfo.cs b/Werewolf for Telegram/Werewolf Node/Models/GameInfo.cs
+index a8cac49..e826c0e 100644
+--- a/Werewolf for Telegram/Werewolf Node/Models/GameInfo.cs	
++++ b/Werewolf for Telegram/Werewolf Node/Models/GameInfo.cs	
+@@ -5,6 +5,7 @@ namespace Werewolf_Node.Models
+ {
+     public class GameInfo
+     {
++        public HashSet<long> DeadUsers { get; set; } = new HashSet<long>();
+         public HashSet<long> Users { get; set; } = new HashSet<long>();  //update this to users alive
+         public long GroupId { get; set; }
+         public int? MessageThreadId { get; set; }
+diff --git a/Werewolf for Telegram/Werewolf Node/Program.cs b/Werewolf for Telegram/Werewolf Node/Program.cs
+index d4a044c..edf42b7 100644
+--- a/Werewolf for Telegram/Werewolf Node/Program.cs	
++++ b/Werewolf for Telegram/Werewolf Node/Program.cs	
+@@ -290,6 +290,7 @@ namespace Werewolf_Node
+                                     Guid = g.Guid,
+                                     Cycle = g.Time,
+                                     State = g.IsRunning ? GameState.Running : g.IsJoining ? GameState.Joining : GameState.Dead,
++                                    DeadUsers = new HashSet<long>(g.Players?.Where(x => x.IsDead).Select(x => x.TeleUser.Id) ?? new long[0]),
+                                     Users = new HashSet<long>(g.Players?.Where(x => !x.IsDead)?.Select(x => x.TeleUser.Id)??new long[]{0}),
+                                     Players = g.Players?.Select(x => new 
+                                     {
+@@ -515,6 +516,7 @@ namespace Werewolf_Node
+                             NodeId = ClientId,
+                             Guid = g.Guid,
+                             State = g.IsRunning ? GameState.Running : g.IsJoining ? GameState.Joining : GameState.Dead,
++                            DeadUsers = new HashSet<long>(g.Players.Where(x => x.IsDead).Select(x => x.TeleUser.Id)),
+                             Users = g.Players != null ? new HashSet<long>(g.Players.Where(x => !x.IsDead).Select(x => x.TeleUser.Id)) : new HashSet<long>(),
+                             PlayerCount = g.Players?.Count ?? 0
+                             //Players = new HashSet<IPlayer>(g.Players)

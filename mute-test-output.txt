@@ -1,0 +1,16 @@
+PASS only ordinary unrestrained dead members restricted
+PASS server leases finite and safe
+PASS notices stay in game topic and admin warned without button
+PASS ordinary member cannot lift
+PASS wrong topic callback rejected
+PASS authorized admin lifts actual restriction
+PASS manual lift not re-applied
+PASS temporary alive state does not lift a dead member before game end
+PASS end immediately lifts remaining game-owned restriction
+PASS pre-existing moderation untouched
+PASS external moderation overrides lease and remains untouched
+PASS basic groups do not simulate mute by deleting messages
+PASS nonforum supergroup restriction and notice supported
+PASS nonforum game ends and restores
+PASS joining game does not restrict
+PASS 15 mock checks, no network

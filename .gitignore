@@ -1,0 +1,5 @@
+.env
+*.token
+media.json
+bin/
+obj/

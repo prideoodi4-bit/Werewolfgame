@@ -1,0 +1,56 @@
+PASS: all 655 unique master keys present
+PASS: 936 nonempty variants with expected placeholder sets
+PASS: 68 distinct configured gameplay event keys
+PASS: exactly five distinct variants for every configured event (340 phrases)
+PASS: all user-requested main event categories covered
+PASS: Werewolf Control/wire game snapshot includes topic
+PASS: Werewolf Control/GameStartInfo carries topic
+PASS: Werewolf Control/GameEndInfo carries topic
+PASS: Werewolf Control/ForceStartInfo carries topic
+PASS: Werewolf Control/PlayerListRequestInfo carries topic
+PASS: Werewolf Control/PlayerFleeInfo carries topic
+PASS: Werewolf Control/LoadLangInfo carries topic
+PASS: Werewolf Control/PlayerSmiteInfo carries topic
+PASS: Werewolf Control/SkipVoteInfo carries topic
+PASS: Werewolf Control/GameKillInfo carries topic
+PASS: Werewolf Control/ExtendTimeInfo carries topic
+PASS: Werewolf Control/JoinButtonRequestInfo carries topic
+PASS: Werewolf Node/wire game snapshot includes topic
+PASS: Werewolf Node/GameStartInfo carries topic
+PASS: Werewolf Node/GameEndInfo carries topic
+PASS: Werewolf Node/ForceStartInfo carries topic
+PASS: Werewolf Node/PlayerListRequestInfo carries topic
+PASS: Werewolf Node/PlayerFleeInfo carries topic
+PASS: Werewolf Node/LoadLangInfo carries topic
+PASS: Werewolf Node/PlayerSmiteInfo carries topic
+PASS: Werewolf Node/SkipVoteInfo carries topic
+PASS: Werewolf Node/GameKillInfo carries topic
+PASS: Werewolf Node/ExtendTimeInfo carries topic
+PASS: Werewolf Node/JoinButtonRequestInfo carries topic
+PASS: all ten node group-ID lookups scoped to topic
+PASS: node start duplicate check scoped to topic
+PASS: persisted game identity comes from actual inserted record
+PASS: game text routes to topic; private target omits topic
+PASS: all four remaining direct game text sends specify topic
+PASS: join events support configured media with their original join button
+PASS: media carries game topic and omits topic for PM
+PASS: animations, stickers and documents use explicit game destination
+PASS: media fallback keeps exact original game context
+PASS: media is opt-in through owner configuration, without upstream default IDs
+PASS: empty media list does not crash game
+PASS: 14 supported media slots, no embedded asset or upstream ID
+PASS: original role balancing invocation retained
+PASS: single and batched join announcements are actually enqueued
+PASS: game locale chooser selects among variants
+PASS: routing model: normal group, reply thread, General, two separate topics, private chat
+PASS: routing model: group/topic identity separation
+PASS: normal chat and General normalization
+PASS: control context cannot attach thread to PM
+PASS: control group/topic lookup
+PASS: node shutdown messages use explicit stored route
+PASS: group callbacks checked against topic
+PASS: flee checks membership in selected topic
+PASS: upstream error destinations disabled
+PASS: developer IDs must be explicitly configured
+PASS: TCP services bound to localhost
+PASS: 55 static checks. No C# build, live Telegram testing, concurrency testing or SQL execution performed.

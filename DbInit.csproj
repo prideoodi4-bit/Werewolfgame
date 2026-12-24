@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><TargetFramework>net472</TargetFramework><OutputType>Exe</OutputType><EnableDefaultItems>false</EnableDefaultItems><LangVersion>latest</LangVersion></PropertyGroup>
+<ItemGroup><Compile Include="DbInit.cs"/><Reference Include="System.Data"/><PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all"/></ItemGroup>
+</Project>
