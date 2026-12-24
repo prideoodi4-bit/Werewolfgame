@@ -38,6 +38,31 @@ edit('Werewolf Control/Program.cs',control)
 # Prevent direct developer updater actions from launching legacy Windows helper.
 edit('Werewolf Control/Handlers/UpdateHandler.cs',lambda s:s.replace('Updater.DoUpdate(query);','throw new NotSupportedException("Deploy through GitHub");').replace('Updater.DoBuild(query);','throw new NotSupportedException("Deploy through GitHub");'))
 edit('Werewolf Control/Commands/DevCommands.cs',lambda s:re.sub(r'Process.Start\(Path.Combine\(Bot.RootDirectory, "Resources\\\\update.exe"\), update.Message.Chat.Id.ToString\(\)\);','throw new NotSupportedException("Deploy through GitHub");',s))
+# Repair legacy eager boolean checks and the Admin Int32 conceptual-model mismatch.
+def fix_start_checks(s):
+    s=swap(s,'if (command.GroupAdminOnly & !isAnonymousAdmin & !UpdateHelper.IsGroupAdmin(update) &\n                                        !UpdateHelper.Devs.Contains(update.Message.From.Id) &','if (command.GroupAdminOnly && !isAnonymousAdmin && !UpdateHelper.IsGroupAdmin(update) &&\n                                        !UpdateHelper.Devs.Contains(update.Message.From.Id) &&')
+    # Record the failing command and stack location privately, without token/connection string.
+    s=swap(s,'command.Method.Invoke(update, args);','''try { command.Method.Invoke(update, args); }
+                                    catch (Exception failure)
+                                    {
+                                        var sqlError = failure;
+                                        while (sqlError.InnerException != null) sqlError = sqlError.InnerException;
+                                        System.Console.Error.WriteLine("Command failed: /" + command.Trigger + " (" + sqlError.GetType().Name + ")");
+                                        if (sqlError is System.Data.SqlClient.SqlException se)
+                                            System.Console.Error.WriteLine("SQL error " + se.Number + ", procedure " + se.Procedure + ", line " + se.LineNumber);
+                                        System.Console.Error.WriteLine(failure.StackTrace);
+                                        System.Console.Error.WriteLine(sqlError.StackTrace);
+                                        throw;
+                                    }''')
+    return s
+edit('Werewolf Control/Handlers/UpdateHandler.cs',fix_start_checks)
+edit('Werewolf Control/Helpers/UpdateHelper.cs',lambda s:swap(s,'return db.Admins.Any(x => x.UserId == id);','''return db.Database.SqlQuery<int>(
+                    "SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.Admin WHERE CONVERT(bigint, UserId) = @id) THEN 1 ELSE 0 END",
+                    new System.Data.SqlClient.SqlParameter("@id", System.Data.SqlDbType.BigInt) { Value = id }).Single() == 1;'''))
+# Log actual DB column type to diagnose any remaining 8115 errors without printing player IDs.
+edit('Werewolf Control/Program.cs',lambda s:swap(s,'var count = db.GlobalBans.Count();','''var count = db.GlobalBans.Count();
+                Console.WriteLine("DB Player.TelegramId type: " + db.Database.SqlQuery<string>(
+                    "SELECT TYPE_NAME(system_type_id) FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.Player') AND name=N'TelegramId'").FirstOrDefault());'''))
 # Block inherited destinations from the original bot. Sentinel is already handled by Send.
 for d in ("Werewolf Control","Werewolf Node"):
     for path in (base/d).rglob("*.cs"):
