@@ -3360,6 +3360,374 @@ def node_media(s):
     return s
 edit('Werewolf Node/Werewolf.cs',node_media)
 
+# End-of-game rating and exact timer presets. No schema or game decisions are changed.
+def rated_node(s):
+    s=swap(s,'var timeToAdd = Math.Max(((Players.Count(x => !x.IsDead) / 5) - 1) * 30, 60);','var timeToAdd = 60; // Existing stored value is the displayed seconds minus 60.')
+    s=swap(s,'DbGroup.LynchTime.ToBold() ?? Settings.TimeLynch.ToBold()','(DbGroup.LynchTime ?? Settings.TimeLynch).ToBold()')
+    # Rating counters are separate from event text and from game state.
+    s=swap(s,'private bool ReportPublished;','''private bool ReportPublished;
+        private sealed class RatingStats
+        {
+            public int GoodVote, BadVote, GoodAction, BadAction, Flee, Idle;
+            public int Reveals, Saves, Attacks, Converts;
+        }
+        private readonly Dictionary<long, RatingStats> RatingStatsById = new Dictionary<long, RatingStats>();
+        private RatingStats RatingStatsFor(long id)
+        {
+            RatingStats value;
+            if (!RatingStatsById.TryGetValue(id, out value))
+                RatingStatsById[id] = value = new RatingStats();
+            return value;
+        }
+        private void RateOutcome(IPlayer actor, IPlayer target, bool vote)
+        {
+            if (actor == null || target == null || actor.Id == target.Id) return;
+            int effect = 0;
+            if (actor.InLove && actor.LoverId == target.Id) effect = -1;
+            else if (actor.Team == ITeam.Village || actor.Team == ITeam.Wolf || actor.Team == ITeam.Cult)
+            {
+                // Neutral roles have ambiguous goals: don't treat them as enemies automatically.
+                if (actor.Team == target.Team) effect = -1;
+                else if (target.Team == ITeam.Village || target.Team == ITeam.Wolf ||
+                         target.Team == ITeam.Cult || target.Team == ITeam.SerialKiller ||
+                         target.Team == ITeam.Arsonist) effect = 1;
+            }
+            else if (!vote && (actor.Team == ITeam.SerialKiller || actor.Team == ITeam.Arsonist)) effect = 1;
+            if (effect == 0) return;
+            lock (ReportGate)
+            {
+                var r = RatingStatsFor(actor.Id);
+                if (vote) { if (effect > 0) r.GoodVote++; else r.BadVote++; }
+                else { if (effect > 0) { r.GoodAction++; r.Attacks++; } else r.BadAction++; }
+            }
+        }
+        private sealed class FinalRating
+        {
+            public IPlayer Player;
+            public double Score, Win, Alive, Votes, Actions, Penalty;
+            public int GoodVote, BadVote, GoodAction, BadAction;
+            public int Reveals, Saves, Attacks, Converts;
+        }
+        private List<FinalRating> FinalRatings;
+        private List<FinalRating> BuildRatings()
+        {
+            lock (ReportGate)
+            {
+                return Players.Select(p =>
+                {
+                    var r = RatingStatsFor(p.Id);
+                    var result = new FinalRating
+                    {
+                        Player = p,
+                        Win = p.Won ? 0.8 : 0,
+                        Alive = p.IsDead ? 0 : 0.3,
+                        GoodVote = r.GoodVote, BadVote = r.BadVote,
+                        GoodAction = r.GoodAction, BadAction = r.BadAction,
+                        Reveals = r.Reveals, Saves = r.Saves, Attacks = r.Attacks, Converts = r.Converts,
+                        Votes = (1.4 * r.GoodVote - 0.8 * r.BadVote) / Math.Max(1, r.GoodVote + r.BadVote),
+                        Actions = Math.Min(2.4, 0.8 * r.GoodAction + (p.Won && p.Team == ITeam.Tanner ? 1.6 : 0))
+                                  - Math.Min(1.8, 0.9 * r.BadAction),
+                        Penalty = r.Flee > 0 ? -3 : r.Idle > 0 ? -2 : 0
+                    };
+                    result.Score = Math.Round(Math.Max(0, Math.Min(10, 6 + result.Win + result.Alive +
+                        result.Votes + result.Actions + result.Penalty)), 1, MidpointRounding.AwayFromZero);
+                    return result;
+                }).OrderByDescending(r => r.Score).ThenBy(r => r.Player.Id).ToList();
+            }
+        }
+        private static string RatingNumber(double score) => score.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        private static string RatingBadge(double score) => score >= 8 ? "🟩" : score >= 6 ? "🟨" : score >= 4 ? "🟧" : "🟥";
+        private string AwardReason(FinalRating r, bool best)
+        {
+            var reasons = new List<string>();
+            if (best)
+            {
+                if (r.GoodVote > 0) reasons.Add("صوّت لصالح فريقه: " + r.GoodVote);
+                if (r.GoodAction > 0)
+                {
+                    bool visible = DbGroup.ShowRolesEnd == "All" ||
+                        (DbGroup.ShowRolesEnd == "Living" && !r.Player.IsDead);
+                    if (visible)
+                    {
+                        if (r.Reveals > 0) reasons.Add("كشف أدوار خصومه: " + r.Reveals);
+                        if (r.Saves > 0) reasons.Add("أنقذ لاعبين من فريقه: " + r.Saves);
+                        if (r.Attacks > 0) reasons.Add("تخلّص من خصومه: " + r.Attacks);
+                        if (r.Converts > 0) reasons.Add("ساهم بضم لاعبين لفريقه: " + r.Converts);
+                        int other = r.GoodAction - r.Reveals - r.Saves - r.Attacks - r.Converts;
+                        if (other > 0) reasons.Add("أفعال مفيدة ثانية: " + other);
+                    }
+                    else reasons.Add("أفعال مفيدة: " + r.GoodAction);
+                }
+                if (r.Player.Won && r.Player.Team == ITeam.Tanner) reasons.Add("حقق هدف دوره");
+                if (r.Player.Won) reasons.Add("فاز");
+                if (!r.Player.IsDead) reasons.Add("ظل عايش لحد النهاية");
+                if (r.BadVote > 0) reasons.Add("تصويت ضد فريقه: " + r.BadVote);
+                if (r.BadAction > 0) reasons.Add("أفعال مؤذية لفريقه: " + r.BadAction);
+            }
+            else
+            {
+                if (r.Penalty == -3) reasons.Add("انسحب من الكيم (ناقص 3 درجات)");
+                if (r.Penalty == -2) reasons.Add("انشال بسبب الخمول (ناقص درجتين)");
+                if (r.BadVote > 0) reasons.Add("تصويت ضد فريقه: " + r.BadVote);
+                if (r.BadAction > 0) reasons.Add("أفعال مؤذية لفريقه: " + r.BadAction);
+                if (r.GoodVote == 0 && r.GoodAction == 0 && !(r.Player.Won && r.Player.Team == ITeam.Tanner))
+                    reasons.Add("ما سجل تصويت أو أفعال مفيدة قابلة للتقييم");
+                if (!r.Player.Won) reasons.Add("ما فاز");
+            }
+            if (best && r.Penalty < 0) reasons.Add(r.Penalty == -3 ? "انسحب من الكيم" : "انشال بسبب الخمول");
+            if (reasons.Count == 0) reasons.Add(best ? "درجته الأعلى من النقاط المسجلة بهالكيم" : "نقاطه المسجلة أقل من البقية");
+            return "السبب: " + string.Join("، ", reasons) + ".";
+        }
+        private string RatingLine(FinalRating r, bool showRole)
+        {
+            var p = r.Player;
+            return (p.IsDead ? "💀 " : "🟢 ") + ReportName(p) +
+                (showRole ? " — " + GetDescription(p.PlayerRole) + (DbGroup.ShowRolesEnd == "Living" ? " " + GetLocaleString(p.Team + "TeamEnd") : "") + (p.InLove ? " ❤️" : "") : "") +
+                (p.Fled ? " (طلع)" : "") + " | " + RatingBadge(r.Score) + " <b>" + RatingNumber(r.Score) + "/10</b>";
+        }
+        private InlineKeyboardMarkup SaveRatingDetails(List<FinalRating> ranked)
+        {
+            try
+            {
+                const string dir = "/app/Logs/ww-ratings";
+                System.IO.Directory.CreateDirectory(dir);
+                string token = Guid.NewGuid().ToString("N");
+                foreach (var file in System.IO.Directory.GetFiles(dir, "*.txt"))
+                    try { if (System.IO.File.GetLastWriteTimeUtc(file) < DateTime.UtcNow.AddDays(-7)) System.IO.File.Delete(file); } catch { }
+                foreach (var r in ranked)
+                {
+                    var details = "<b>📊 تقييمك بكيم ذيب الغلابة</b>\\n" +
+                        ReportName(r.Player) + " — " + GetDescription(r.Player.PlayerRole) + "\\n" +
+                        RatingBadge(r.Score) + " <b>" + RatingNumber(r.Score) + "/10</b>\\n\\n" +
+                        "الدرجة الأساسية: 6.0\\n" +
+                        "الفوز: " + RatingNumber(r.Win) + "\\n" +
+                        "البقاء: " + RatingNumber(r.Alive) + "\\n" +
+                        "التصويت: " + RatingNumber(r.Votes) + " (مفيد: " + r.GoodVote + "، ضد الفريق: " + r.BadVote + ")\\n" +
+                        "الأفعال المسجلة: " + RatingNumber(r.Actions) + " (مفيدة: " + r.GoodAction + "، مؤذية: " + r.BadAction + ")\\n" +
+                        "الانسحاب أو الخمول: " + RatingNumber(r.Penalty) + "\\n\\n" +
+                        "الموت بحد ذاته ما ينقص درجتك. التقييم يعتمد على الأحداث اللي يكدر البوت يقيسها، مو على الحچي بالكروب.";
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(dir, token + "_" + r.Player.Id + ".txt"), details);
+                }
+                return new InlineKeyboardMarkup(new[] { InlineKeyboardButton.WithUrl("📊 تحليل أدائي", "https://t.me/" + Program.Me.Username + "?start=rating_" + token) });
+            }
+            catch (Exception e) { Console.Error.WriteLine("Rating details unavailable: " + e.GetType().Name); return null; }
+        }
+        private void QueueFinalRating(string narrative, string media)
+        {
+            FinalRatings = BuildRatings();
+            var ranked = FinalRatings;
+            var lines = new List<string> { "<b>🏁 خلص الكيم — ذيب الغلابة</b>", narrative,
+                "👥 " + ranked.Count + " لاعب | 🟢 " + ranked.Count(r => !r.Player.IsDead) +
+                " | 💀 " + ranked.Count(r => r.Player.IsDead),
+                "⏱ " + (_timePlayed ?? DateTime.Now.Subtract(_timeStarted)).ToString(@"hh\\:mm\\:ss") };
+            // Match the existing role-visibility settings; don't expose hidden roles here.
+            if (DbGroup.ShowRolesEnd == "None")
+            {
+                lines.Add("\\n<b>📊 تقييم اللاعبين</b>");
+                lines.AddRange(ranked.Select(r => RatingLine(r, false)));
+            }
+            else
+            {
+                var visible = ranked.Where(r => DbGroup.ShowRolesEnd == "All" || !r.Player.IsDead).ToList();
+                lines.Add("\\n<b>🏆 الفايزين</b>");
+                lines.AddRange(visible.Where(r => r.Player.Won).Select(r => RatingLine(r, true)));
+                if (!visible.Any(r => r.Player.Won)) lines.Add("—");
+                lines.Add("\\n<b>الخاسرين</b>");
+                lines.AddRange(visible.Where(r => !r.Player.Won).Select(r => RatingLine(r, true)));
+                if (!visible.Any(r => !r.Player.Won)) lines.Add("—");
+            }
+            if (ranked.Count > 0)
+            {
+                var best = ranked.First();
+                var worst = ranked.Last();
+                int bestTies = ranked.Count(x => x.Score == best.Score);
+                int worstTies = ranked.Count(x => x.Score == worst.Score);
+                lines.Add("\\n🏅 <b>نجم الكيم:</b> " + ReportName(best.Player) + (bestTies > 1 ? " (تعادل ويا " + (bestTies - 1) + ")" : "") + " — <b>" + RatingNumber(best.Score) + "/10</b>");
+                lines.Add(AwardReason(best, true));
+                if (worst.Score != best.Score)
+                {
+                    lines.Add("📉 <b>الأقل أداءً:</b> " + ReportName(worst.Player) + (worstTies > 1 ? " (تعادل ويا " + (worstTies - 1) + ")" : "") + " — <b>" + RatingNumber(worst.Score) + "/10</b>");
+                    lines.Add(AwardReason(worst, false));
+                }
+                else lines.Add("📉 <b>الأقل أداءً:</b> ماكو فرق بالتقييم.");
+            }
+            var menu = SaveRatingDetails(ranked);
+            string part = ""; bool first = true;
+            foreach (string line in lines)
+            {
+                if (part.Length > 0 && part.Length + line.Length + 1 > 3200)
+                {
+                    SendWithQueue(new Message(part, first ? media : null) { Standalone = true });
+                    first = false; part = "<b>📊 تكملة التقييم</b>\\n";
+                }
+                part += line + "\\n";
+            }
+            if (part.Length > 0)
+                SendWithQueue(new Message(part, first ? media : null) { Standalone = true, ResultMenu = menu });
+        }
+''')
+    # Existing report score calls for verified informational/protection successes and inactivity.
+    s=swap(s,'ReportScores[p.Id] = total + delta;', '''ReportScores[p.Id] = total + delta;
+                var r = RatingStatsFor(p.Id);
+                if (delta == 2)
+                {
+                    r.GoodAction++;
+                    if (p.PlayerRole == IRole.GuardianAngel) r.Saves++;
+                    else if (p.PlayerRole == IRole.Seer || p.PlayerRole == IRole.Detective) r.Reveals++;
+                }
+                else if (delta == -4) r.Flee++;
+                else if (delta == -3) r.Idle++;''')
+    s=swap(s,'ReportScore(actor, ReportTeamAction(actor, target));','ReportScore(actor, ReportTeamAction(actor, target));\n            RateOutcome(actor, target, true);')
+    s=swap(s,'foreach (var actor in actors) ReportScore(actor, ReportTeamAction(actor, victim));','''foreach (var actor in actors)
+                {
+                    ReportScore(actor, ReportTeamAction(actor, victim));
+                    // Only direct intentional attack methods, never incidental/random deaths.
+                    if (method == KillMthd.Eat || method == KillMthd.Shoot || method == KillMthd.HunterShot ||
+                        method == KillMthd.SerialKilled || method == KillMthd.Hunt || method == KillMthd.HunterCult ||
+                        method == KillMthd.Burn)
+                        RateOutcome(actor, victim, false);
+                }''')
+    s=swap(s,'Transform(target, IRole.Cultist, TransformationMethod.ConvertToCult, newTeamMembers: cultists, oldTeamMates: Players.Where(x => x.PlayerRole == IRole.Mason && x.Id != target.Id && !x.IsDead));','''Transform(target, IRole.Cultist, TransformationMethod.ConvertToCult, newTeamMembers: cultists, oldTeamMates: Players.Where(x => x.PlayerRole == IRole.Mason && x.Id != target.Id && !x.IsDead));
+                foreach (var c in voteCult.GroupBy(x => x.Id).Select(x => x.First()))
+                    lock (ReportGate) { var rating = RatingStatsFor(c.Id); rating.GoodAction++; rating.Converts++; }''')
+    s=swap(s,'Send(GetLocaleString("SeerSees", target.GetName(), GetDescription(IRole.Seer)), sorcerer.Id);','Send(GetLocaleString("SeerSees", target.GetName(), GetDescription(IRole.Seer)), sorcerer.Id);\n                            lock (ReportGate) { var rating = RatingStatsFor(sorcerer.Id); rating.GoodAction++; rating.Reveals++; }')
+    # Ensure the results and highlights are sent in their original topic and in order.
+    s=swap(s,'public bool Joining { get; set; } = false;', '''public bool Joining { get; set; } = false;
+            public bool Standalone { get; set; }
+            public InlineKeyboardMarkup ResultMenu { get; set; }''')
+    s=swap(s,'if (m.Joining)\n                        {','''if (m.Standalone)
+                        {
+                            _messageQueue.Dequeue();
+                            if (!String.IsNullOrEmpty(final)) { Send(final, menu: requestPM ? _requestPMButton : null).GetAwaiter().GetResult(); final = ""; }
+                            requestPM = false; pList = false;
+                            SendStandalone(m);
+                            continue;
+                        }
+                        if (m.Joining)
+                        {''')
+    s=swap(s,'if (m.GifId != null)\n                    {','''if (m.Standalone)
+                    {
+                        if (!String.IsNullOrEmpty(final)) { Send(final).GetAwaiter().GetResult(); final = ""; }
+                        SendStandalone(m);
+                        continue;
+                    }
+                    if (m.GifId != null)
+                    {''')
+    s=swap(s,'private void SendPlayerList(bool joining = false)','''private void SendStandalone(Message m)
+        {
+            try { SendMediaWithText(m.Msg, m.GifId, ChatId, m.ResultMenu).GetAwaiter().GetResult(); }
+            catch (Exception e) { Console.Error.WriteLine("Final message failed: " + e.GetType().Name); }
+        }
+
+        private void SendPlayerList(bool joining = false)''')
+    # Keep report event generation identical; substitute rating-based awards and order sends.
+    start=s.index('private void PublishGameReport(ITeam team)')
+    end=s.index('private bool DoGameEnd(',start)
+    block=s[start:end]
+    block=swap(block,'var ranked = roster.Select(p => new { Player = p, Score = (scores.TryGetValue(p.Id, out var pts) ? pts : 0) + (p.Won ? 3 : 0) + (!p.IsDead ? 1 : 0) })\n                    .OrderByDescending(x => x.Score).ThenBy(x => x.Player.Id).ToList();','var ranked = FinalRatings ?? BuildRatings();')
+    block=swap(block,'worstText="📉 <b>الأقل أداءً:</b> " + ReportName(worst);','worstText=ranked.First().Score == ranked.Last().Score ? "📉 <b>الأقل أداءً:</b> ماكو فرق بالتقييم." : "📉 <b>الأقل أداءً:</b> " + ReportName(worst);')
+    block=swap(block,'if(starMedia==null && worstMedia==null) {lines.Add("\\n"+starText);lines.Add(worstText);}','// Awards already appear in the final result; preserve configured award media below.')
+    block=block.replace('Send(part, ChatId).GetAwaiter().GetResult();','SendWithQueue(new Message(part) { Standalone = true });')
+    block=block.replace('SendMediaWithText(starText,starMedia,ChatId).GetAwaiter().GetResult();','if (starMedia != null) SendWithQueue(new Message(starText, starMedia) { Standalone = true });').replace('SendMediaWithText(worstText,worstMedia,ChatId).GetAwaiter().GetResult();','if (worstMedia != null) SendWithQueue(new Message(worstText, worstMedia) { Standalone = true });')
+    s=s[:start]+block+s[end:]
+    start=s.index('private bool DoGameEnd(')
+    end=s.index('var customwins =',start)
+    block=s[start:end]
+    block=swap(block,'var msg = "";','var msg = "";\n                string victoryMedia = null;')
+    block,n=re.subn(r'SendWithQueue\(msg, GetRandomImage\((\w+)\)\);',r'victoryMedia = GetRandomImage(\1);',block)
+    assert n==10,n
+    a=block.index('                switch (DbGroup.ShowRolesEnd)')
+    b=block.index('                SendWithQueue(msg);',a)+len('                SendWithQueue(msg);')
+    block=block[:a]+'''                if (game.TimeStarted.HasValue)
+                    _timePlayed = game.TimeEnded.Value - game.TimeStarted.Value;
+                try { QueueFinalRating(msg, victoryMedia); }
+                catch (Exception e)
+                {
+                    // Rating errors must never stop an otherwise completed game.
+                    Console.Error.WriteLine("Rating result unavailable: " + e.GetType().Name);
+                    SendWithQueue(msg, victoryMedia);
+                    var fallback = GetLocaleString("PlayersAlive") + ": " + Players.Count(x => !x.IsDead) + "/" + Players.Count + "\\n";
+                    foreach (var p in Players.Where(p => DbGroup.ShowRolesEnd == "All" || DbGroup.ShowRolesEnd == "None" || !p.IsDead))
+                        fallback += p.GetName() + (DbGroup.ShowRolesEnd == "None" ? "" : " — " + GetDescription(p.PlayerRole) + " " + GetLocaleString(p.Won ? "Won" : "Lost")) + "\\n";
+                    SendWithQueue(fallback);
+                }
+                '''+block[b:]
+    return s[:start]+block+s[end:]
+edit('Werewolf Node/Werewolf.cs',rated_node)
+
+def rating_control(s):
+    a='                    if (String.IsNullOrEmpty(args[1]))'
+    return swap(s,a,'''                    if (args.Length > 1 && args[1] != null && args[1].StartsWith("rating_", StringComparison.Ordinal))
+                    {
+                        Guid token;
+                        var result = "ما لكيت تقييم إلك بهذا الكيم، أو انتهت مدة حفظه.";
+                        if (Guid.TryParseExact(args[1].Substring(7), "N", out token))
+                        {
+                            try
+                            {
+                                var path = System.IO.Path.Combine("/app/Logs/ww-ratings", token.ToString("N") + "_" + u.Message.From.Id + ".txt");
+                                if (System.IO.File.Exists(path) && System.IO.File.GetLastWriteTimeUtc(path) >= DateTime.UtcNow.AddDays(-7))
+                                    result = System.IO.File.ReadAllText(path);
+                            }
+                            catch { }
+                        }
+                        Bot.Send(result, u.Message.Chat.Id);
+                        return;
+                    }
+
+'''+a)
+edit('Werewolf Control/Commands/GeneralCommands.cs',rating_control)
+
+def expanded_timers(s):
+    for mode,field,choices,offset in [
+        ('day','DayTime',[60,75,90,105,120,135,150,180,210,240,270,300,360,420,480,600],60),
+        ('night','NightTime',[15,20,30,45,60,75,90,105,120,150,180,210,240,300],0),
+        ('lynch','LynchTime',[15,20,30,45,60,75,90,105,120,150,180,210,240,300],0)]:
+        start=s.index('case "'+mode+'timer":')
+        end=s.index('case "set'+mode+'":',start)
+        b=s[start:end]
+        a=b.index('buttons.Add(InlineKeyboardButton.WithCallbackData("')
+        z=b.index('Bot.ReplyToCallback',a)
+        cs=', '.join(map(str,choices))
+        b=b[:a]+'''foreach (int seconds in new[] { '''+cs+''' })
+                                buttons.Add(InlineKeyboardButton.WithCallbackData(seconds.ToString(), $"set'''+mode+'''|{groupid}|{seconds - '''+str(offset)+'''}"));
+                            var rows = buttons.Select((button,index) => new { button,index })
+                                .GroupBy(x => x.index / 3).Select(g => g.Select(x => x.button).ToArray()).ToList();
+                            rows.Add(new[] { InlineKeyboardButton.WithCallbackData(Cancel, $"set'''+mode+'''|{groupid}|cancel") });
+                            menu = new InlineKeyboardMarkup(rows.ToArray());
+                            '''+b[z:]
+        # One switch scope in C#: use unique row variable per timer.
+        b=b.replace('var rows =','var '+mode+'Rows =').replace('rows.Add(',mode+'Rows.Add(').replace('rows.ToArray()',mode+'Rows.ToArray()')
+        s=s[:start]+b+s[end:]
+        old='grp.'+field+' = int.Parse(choice);'
+        values=', '.join(str(c-offset) for c in choices)
+        new='''int '''+mode+'''Seconds;
+                            if (!int.TryParse(choice, out '''+mode+'''Seconds) || !new[] { '''+values+''' }.Contains('''+mode+'''Seconds))
+                            {
+                                Bot.Api.AnswerCallbackQueryAsync(callbackQueryId: query.Id, text: "اختار وقت من القائمة.");
+                                return;
+                            }
+                            grp.'''+field+' = '+mode+'Seconds;'
+        s=swap(s,old,new)
+    return s
+edit('Werewolf Control/Handlers/UpdateHandler.cs',expanded_timers)
+
+def timer_words(s):
+    texts={
+        "SetDayTimeQ":"اختار مدة الصبح بالثواني. الوقت اللي تختاره هو نفسه المستخدم بالكيم.\\nالافتراضي: {0}\\nالحالي: {1}",
+        "SetDayTimeA":"تم، وقت الصبح {0} ثانية.",
+        "SetNightTimeQ":"اختار مدة الليل بالثواني. بعض الأدوار تحتاج 120 ثانية على الأقل بأول ليلة، وإذا الكل خلص اختياراته ممكن ينتهي الليل أبكر.\\nالافتراضي: {0}\\nالحالي: {1}",
+        "SetNightTimeA":"تم، وقت الليل {0} ثانية.",
+        "SetLynchTimeQ":"اختار مدة التصويت بالثواني. إذا الكل صوّت ممكن يخلص أبكر.\\nالافتراضي: {0}\\nالحالي: {1}",
+        "SetLynchTimeA":"تم، وقت التصويت {0} ثانية."
+    }
+    for key,value in texts.items():
+        pat=r'(<string key="'+key+r'">\s*<value>).*?(</value>)'
+        s,n=re.subn(pat,lambda m:m[1]+value+m[2],s,count=1,flags=re.S)
+        assert n==1,key
+    return s
+edit('Languages/Iraqi.xml',timer_words)
+
 # Retain explicit compile items and framework/project references from the upstream projects.
 for d in ('Database','Shared','TcpFramework','Werewolf Control','Werewolf Node'):
     folder=base/d; old=E.parse(next(folder.glob('*.csproj'))).getroot()
