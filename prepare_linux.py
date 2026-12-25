@@ -3728,6 +3728,279 @@ def timer_words(s):
     return s
 edit('Languages/Iraqi.xml',timer_words)
 
+
+# Presentation-only: safe name rendering, bidirectional layout, and readable rosters.
+def unified_display_names(s):
+    start=s.index('        private static string ListTextLimit(')
+    end=s.index('        public static string GetName(this IPlayer',start)
+    helper=r"""
+        // Count text elements rather than UTF-16 units. Preserve combining
+        // accents, surrogate pairs, emoji modifiers, ZWJ sequences and flags.
+        private static System.Collections.Generic.List<string> VisibleNameElements(string input)
+        {
+            var parts = new System.Collections.Generic.List<string>();
+            int previous = -1, regionalRun = 0;
+            for (int i = 0; i < input.Length;)
+            {
+                int len = char.IsSurrogatePair(input, i) ? 2 : 1;
+                int cp = len == 2 ? char.ConvertToUtf32(input, i) : input[i];
+                var cat = System.Globalization.CharUnicodeInfo.GetUnicodeCategory(input, i);
+                string piece = input.Substring(i, len);
+                i += len;
+                bool regional = cp >= 0x1F1E6 && cp <= 0x1F1FF;
+                bool extend = cat == System.Globalization.UnicodeCategory.NonSpacingMark ||
+                    cat == System.Globalization.UnicodeCategory.SpacingCombiningMark ||
+                    cat == System.Globalization.UnicodeCategory.EnclosingMark ||
+                    cp == 0x200D || cp == 0x200C || previous == 0x200D ||
+                    (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+                    (cp >= 0xE0020 && cp <= 0xE007F) ||
+                    (regional && regionalRun % 2 == 1);
+                if (extend && parts.Count > 0) parts[parts.Count - 1] += piece;
+                else parts.Add(piece);
+                regionalRun = regional ? regionalRun + 1 : 0;
+                previous = cp;
+            }
+            return parts;
+        }
+
+        private static string ListTextLimit(string s, int limit)
+        {
+            if (limit <= 0) return s;
+            var parts = VisibleNameElements(s);
+            if (parts.Count <= limit) return s;
+            return string.Concat(parts.Take(limit - 1)) + "…";
+        }
+
+        private static string UniversalListName(IPlayer player, string decorated, bool dead,
+            bool menu = false, int maxVisible = 0)
+        {
+            string original = CleanListText(decorated);
+            string raw = CleanListText(player.Name);
+            string alias = CleanListText(PlainFallback(raw, player));
+            long id = player.TeleUser?.Id ?? player.Id;
+            string Link(string text) => menu ? text :
+                $"<a href=\"tg://user?id={id}\">{text.FormatHTML()}</a>";
+            string Safe(string text) => menu ? text : text.FormatHTML();
+            // Keep compatibility lettering outside the link, retaining the
+            // known-working plain alias as the clickable fallback.
+            bool basic = raw.All(IsBasicNameChar) && raw.Any(char.IsLetterOrDigit);
+            bool distinct = raw.Length > 0 && original.Length > 0 && !basic &&
+                !string.Equals(raw, alias, StringComparison.Ordinal);
+            if (raw.Length == 0 || original.Length == 0) original = alias;
+            if (maxVisible > 0 && distinct)
+            {
+                int a = VisibleNameElements(alias).Count;
+                int o = VisibleNameElements(original).Count;
+                // The space and parentheses are 3 visible characters.
+                if (a + o + 3 > maxVisible)
+                {
+                    int aliasBudget = Math.Min(a, Math.Max(5, (maxVisible - 3) / 2));
+                    int originalBudget = maxVisible - 3 - aliasBudget;
+                    if (originalBudget < 2) { original = alias; distinct = false; }
+                    else
+                    {
+                        original = ListTextLimit(original, originalBudget);
+                        alias = ListTextLimit(alias, aliasBudget);
+                    }
+                }
+            }
+            if (maxVisible > 0 && !distinct) original = ListTextLimit(original, maxVisible);
+            // Preserve the readable alternative even for blank-display or
+            // unknown decorations; never replace the database name or ID.
+            string display = distinct
+                ? "\u2068" + Safe(original) + "\u2069 (" + "\u2068" + Link(alias) + "\u2069)"
+                : Link(original);
+            return "\u2068" + display + "\u2069";
+        }
+
+"""
+    s=s[:start]+helper+s[end:]
+    s=swap(s,'bool dead = false, bool playerList = false)','bool dead = false, bool playerList = false, int maxVisible = 0)')
+    s=swap(s,'var name = player.Name;', 'var name = player.Name ?? "";')
+    start=s.index('            if (menu)\n                return name;',s.index('public static string GetName(this IPlayer'))
+    end=s.index('\n        }',start)
+    s=s[:start]+'''            // All player-facing name calls use the same renderer. Menu labels
+            // remain plain text; the callback payload is still the numeric ID.
+            string display = UniversalListName(player, name, dead, menu, maxVisible);
+            return dead && !playerList && !menu ? "<b>" + display + "</b>" : display;'''+s[end:]
+    return s
+edit('Werewolf Node/Helpers/Extensions.cs', unified_display_names)
+
+def layout_node(s):
+    # Keep voting payloads and player names used by game logic unchanged.
+    s=swap(s,'InlineKeyboardButton.WithCallbackData(x.Name,', 'InlineKeyboardButton.WithCallbackData(x.GetName(menu: true),')
+    s=swap(s,'GetLocaleString("ChoiceAccepted") + " - " + target.Name','GetLocaleString("ChoiceAccepted") + " - " + target.GetName(menu: true)')
+    # Start announcements are made before the initiating user joins.
+    s=swap(s,'u.FirstName.FormatHTML());', '(new IPlayer { TeleUser = u, Name = u.FirstName, Id = u.Id }).GetName());')
+    # Only change the non-joining roster rendering; join/edit lifecycle stays intact.
+    start=s.index('                            LastPlayersOutput = DateTime.Now;',s.index('private void SendPlayerList(bool joining = false)'))
+    end=s.index('                        _playerListChanged = false;',start)
+    s=s[:start]+r'''                            LastPlayersOutput = DateTime.Now;
+                            var alive = players.Where(p => !p.IsDead).ToList();
+                            var dead = players.Where(p => p.IsDead).OrderBy(p => p.TimeDied).ToList();
+                            var loveEmojiList = new List<string> { "❤️", "🧡", "💛", "💚", "💜", "🤎" };
+                            var loveEmoji = GameBalancing.IsDateAnywhere(14, 2, 2021) ? loveEmojiList[Program.R.Next(0, loveEmojiList.Count)] : "❤️";
+                            if (ShufflePlayerList) alive = alive.OrderBy(p => Program.R.Next()).ToList();
+                            else loveEmoji = "❤️";
+                            msg = "<b>👥 قائمة اللاعبين — " + players.Count + " لاعب</b>\n\n"
+                                + "<b>🟢 العايشين (" + alive.Count + ")</b>\n";
+                            foreach (var p in alive)
+                                msg += "🟢 " + p.GetName(playerList: true) + "\n";
+                            if (alive.Count == 0) msg += "—\n";
+                            msg += "\n" + ResultDivider + "\n<b>💀 الميتين (" + dead.Count + ")</b>\n";
+                            foreach (var p in dead)
+                            {
+                                string details = p.GetName(dead: true, playerList: true);
+                                if (p.Fled) details += " — " + GetLocaleString("RanAway");
+                                if (DbGroup.HasFlag(GroupConfig.ShowRolesDeath))
+                                    details += " — " + GetDescription(p.PlayerRole) + (p.InLove ? loveEmoji : "");
+                                msg += "💀 <s>" + details + "</s>\n";
+                            }
+                            if (dead.Count == 0) msg += "—\n";
+                        }
+'''+s[end:]
+    start=s.index('        private string RatingLine(FinalRating r, bool showRole)')
+    end=s.index('        private InlineKeyboardMarkup SaveRatingDetails',start)
+    s=s[:start]+r'''        private const string ResultDivider = "────────────────";
+        private string RatingLine(FinalRating r, bool showRole, bool star)
+        {
+            var p = r.Player;
+            string number = RatingNumber(r.Score);
+            string pad = number.Length < 4 ? "\u2007" : "";
+            // LRM anchors the paragraph; LRI isolates the badge and score.
+            // Each name is already isolated by GetName. Role is a separate FSI.
+            return "\u200E\u2066" + (star ? "🟦" : RatingBadge(r.Score)) + " <b>" + number + "</b>" +
+                pad + " ┊\u2069 " + p.GetName(playerList: true, maxVisible: 18) +
+                (p.IsDead ? " \u2066💀\u2069" : "") +
+                (showRole ? " · \u2068" + GetDescription(p.PlayerRole) +
+                    (DbGroup.ShowRolesEnd == "Living" ? " " + GetLocaleString(p.Team + "TeamEnd") : "") +
+                    (p.InLove ? " ❤️" : "") + "\u2069" : "") +
+                (p.Fled ? " (طلع)" : "");
+        }
+
+        // Every quote is complete and individually bounded. The existing
+        // message splitter must never split an HTML tag or a player line.
+        private List<string> RatingGroup(string title, List<FinalRating> group, bool showRole, FinalRating star)
+        {
+            var result = new List<string>();
+            string heading = ResultDivider + "\n<b>" + title + " (" + group.Count + ")</b>\n";
+            string part = "";
+            foreach (var r in group)
+            {
+                string line = RatingLine(r, showRole, r == star);
+                if (part.Length > 0 && part.Length + line.Length + 2 > 2400)
+                {
+                    result.Add(heading + "<blockquote>" + part + "</blockquote>");
+                    part = "";
+                }
+                if (part.Length > 0) part += "\n\n";
+                part += line;
+            }
+            result.Add(heading + "<blockquote>" + (part.Length == 0 ? "—" : part) + "</blockquote>");
+            return result;
+        }
+''' + s[end:]
+    start=s.index('            var lines = new List<string> {',s.index('private void QueueFinalRating('))
+    end=s.index('            var menu = SaveRatingDetails(ranked);',start)
+    s=s[:start]+r'''            var lines = new List<string> { "<b>🏁 GAME OVER</b>", narrative,
+                "👥 " + ranked.Count + " لاعب | ⏱ " + (_timePlayed ?? DateTime.Now.Subtract(_timeStarted)).ToString(@"hh\:mm\:ss"),
+                "العايشين: <b>" + ranked.Count(r => !r.Player.IsDead) + "</b> | الميتين: <b>" + ranked.Count(r => r.Player.IsDead) + "</b>" };
+            var best = ranked.FirstOrDefault();
+            if (DbGroup.ShowRolesEnd == "None")
+                lines.AddRange(RatingGroup("📊 تقييم اللاعبين", ranked, false, best));
+            else
+            {
+                var visible = ranked.Where(r => DbGroup.ShowRolesEnd == "All" || !r.Player.IsDead).ToList();
+                lines.AddRange(RatingGroup("🏆 الفايزين", visible.Where(r => r.Player.Won).ToList(), true, best));
+                lines.AddRange(RatingGroup("الخاسرين", visible.Where(r => !r.Player.Won).ToList(), true, best));
+            }
+            if (best != null)
+            {
+                var worst = ranked.Last();
+                int bestTies = ranked.Count(x => x.Score == best.Score);
+                int worstTies = ranked.Count(x => x.Score == worst.Score);
+                lines.Add(ResultDivider + "\n<b>🏅 نجم الكيم</b>\n\u200E\u2066🟦 <b>" + RatingNumber(best.Score) + "/10</b> ┊\u2069 " +
+                    best.Player.GetName(playerList: true, maxVisible: 18) + (bestTies > 1 ? " (تعادل ويا " + (bestTies - 1) + ")" : "") +
+                    "\n<blockquote>" + AwardReason(best, true).FormatHTML() + "</blockquote>");
+                if (worst.Score != best.Score)
+                    lines.Add("<b>📉 الأقل أداءً</b>\n\u200E\u2066" + RatingBadge(worst.Score) + " <b>" + RatingNumber(worst.Score) + "/10</b> ┊\u2069 " +
+                        worst.Player.GetName(playerList: true, maxVisible: 18) + (worstTies > 1 ? " (تعادل ويا " + (worstTies - 1) + ")" : "") +
+                        "\n<blockquote>" + AwardReason(worst, false).FormatHTML() + "</blockquote>");
+                else lines.Add("📉 <b>الأقل أداءً:</b> ماكو فرق بالتقييم.");
+            }
+''' + s[end:]
+    # Keep the join-message edit within Telegram's size budget. For a very
+    # long live roster, split at complete lines and preserve the first message ID.
+    s=swap(s,'players.Aggregate("", (current, p) => current + ($"{p.GetName(playerList: true)}\\n"));',
+        'players.Aggregate("", (current, p) => current + ($"{p.GetName(playerList: true, maxVisible: 80)}\\n"));')
+    s=swap(s,'SendWithQueue(new Message(msg) { PlayerList = true, Joining = joining });',
+        'if (joining) SendWithQueue(new Message(msg) { PlayerList = true, Joining = true });\n                        else QueueLiveRoster(msg);')
+    s=swap(s,'        public void OutputPlayers()',r"""
+        private static int RosterTextLength(string html)
+        {
+            return System.Net.WebUtility.HtmlDecode(System.Text.RegularExpressions.Regex.Replace(html, "<[^>]*>", "")).Length;
+        }
+
+        private void QueueLiveRoster(string msg)
+        {
+            string part = ""; bool first = true;
+            foreach (string line in msg.Split('\n'))
+            {
+                if (part.Length > 0 && RosterTextLength(part + line) > 3200)
+                {
+                    SendWithQueue(new Message(part) { PlayerList = first, Standalone = !first });
+                    first = false; part = "<b>👥 تكملة قائمة اللاعبين</b>\n";
+                }
+                part += line + "\n";
+            }
+            if (part.Length > 0)
+                SendWithQueue(new Message(part) { PlayerList = first, Standalone = !first });
+        }
+
+        public void OutputPlayers()""")
+    s=swap(s,'if (!String.IsNullOrEmpty(final)) { Send(final, menu: requestPM ? _requestPMButton : null).GetAwaiter().GetResult(); final = ""; }',
+        'if (!String.IsNullOrEmpty(final)) { try { var sent = Send(final, menu: requestPM ? _requestPMButton : null).GetAwaiter().GetResult(); if (pList) _playerListId = sent.MessageId; } catch { if (pList) _playerListId = 0; } final = ""; }')
+    # Modern Telegram HTML quotes are server-side; if a client/server rejects
+    # that tag, retry the same topic with a plain layout, not General.
+    s=swap(s,'catch (Exception e) { Console.Error.WriteLine("Final message failed: " + e.GetType().Name); }',
+'''catch (Exception e)
+            {
+                if (m.Msg.Contains("<blockquote>") && e.Message.IndexOf("parse", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    try { SendMediaWithText(m.Msg.Replace("<blockquote>", "").Replace("</blockquote>", ""), null, ChatId, m.ResultMenu).GetAwaiter().GetResult(); return; }
+                    catch { }
+                }
+                Console.Error.WriteLine("Final message failed: " + e.GetType().Name);
+            }''')
+    return s
+edit('Werewolf Node/Werewolf.cs', layout_node)
+
+
+# Keep the victory announcement/media and the rating report in separate FIFO
+# messages. Both use the existing same-topic standalone sender.
+def split_victory_rating(s):
+    s=swap(s, 'private void QueueFinalRating(string narrative, string media)', 'private void QueueFinalRating()')
+    s=swap(s, 'var lines = new List<string> { "<b>🏁 GAME OVER</b>", narrative,',
+        'var lines = new List<string> { "<b>🏁 GAME OVER</b>",')
+    start=s.index('private void QueueFinalRating()')
+    end=s.index('private string ReportName(',start)
+    section=s[start:end]
+    section=swap(section, 'string part = ""; bool first = true;', 'string part = "";')
+    assert section.count('first ? media : null') == 2
+    section=section.replace('new Message(part, first ? media : null)', 'new Message(part)')
+    section=swap(section, 'first = false; part =', 'part =')
+    s=s[:start]+section+s[end:]
+    s=swap(s, 'try { QueueFinalRating(msg, victoryMedia); }',
+        '''// Queue exactly one victory announcement, even when no media is configured.
+                SendWithQueue(new Message(msg, victoryMedia) { Standalone = true });
+                try { QueueFinalRating(); }''')
+    s=swap(s, '                    SendWithQueue(msg, victoryMedia);\n                    var fallback',
+        '                    var fallback')
+    s=swap(s, '                    SendWithQueue(fallback);\n                }',
+        '                    SendWithQueue(new Message(fallback) { Standalone = true });\n                }')
+    return s
+edit('Werewolf Node/Werewolf.cs', split_victory_rating)
+
 # Retain explicit compile items and framework/project references from the upstream projects.
 for d in ('Database','Shared','TcpFramework','Werewolf Control','Werewolf Node'):
     folder=base/d; old=E.parse(next(folder.glob('*.csproj'))).getroot()
