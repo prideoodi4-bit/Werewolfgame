@@ -3491,7 +3491,7 @@ def rated_node(s):
             {
                 const string dir = "/app/Logs/ww-ratings";
                 System.IO.Directory.CreateDirectory(dir);
-                string token = Guid.NewGuid().ToString("N");
+                string token = System.Guid.NewGuid().ToString("N");
                 foreach (var file in System.IO.Directory.GetFiles(dir, "*.txt"))
                     try { if (System.IO.File.GetLastWriteTimeUtc(file) < DateTime.UtcNow.AddDays(-7)) System.IO.File.Delete(file); } catch { }
                 foreach (var r in ranked)
